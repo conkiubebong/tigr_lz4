@@ -44,11 +44,13 @@ def block_compress(data: list[int]) -> list[int]:
     out: list[int] = []
     for b in data:
         if b < 0 or b > 255: raise ValueError("lz4: byte out of range")
-    table: list[int] = [-1] * 65536
+    # A compact table keeps allocation and cache pressure bounded; offsets are
+    # still validated at 16-bit width when a candidate is selected.
+    table: list[int] = [-1] * 4096
     anchor: int = 0; i: int = 0; limit: int = n - 5
     while i + 4 <= limit:
         h: int = ((data[i] * 251 + data[i + 1]) * 251 + data[i + 2]) * 251 + data[i + 3]
-        h = h & 65535; prev: int = table[h]; table[h] = i
+        h = h & 4095; prev: int = table[h]; table[h] = i
         if prev >= 0 and i - prev <= 65535 and data[prev] == data[i] and data[prev + 1] == data[i + 1] and data[prev + 2] == data[i + 2] and data[prev + 3] == data[i + 3]:
             ml: int = 4
             while i + ml < limit and data[prev + ml] == data[i + ml]: ml += 1
