@@ -12,7 +12,7 @@
     "streaming",
     "decompress"
   ],
-  "latest": "v0.1.4",
+  "latest": "v0.1.5",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_lz4/releases/download/v0.1.0/tigr_lz4-v0.1.0.zip",
@@ -40,6 +40,12 @@
     },
     "v0.1.4": {
       "url": "https://github.com/conkiubebong/tigr_lz4/releases/download/v0.1.4/tigr_lz4-v0.1.4.zip",
+      "sha256": "a9e412e3a738b59f8734e1abf08a1a4f2080df84203da2900736cf873df8abc3",
+      "date": "2026-12-16",
+      "dependencies": {}
+    },
+    "v0.1.5": {
+      "url": "https://github.com/conkiubebong/tigr_lz4/releases/download/v0.1.5/tigr_lz4-v0.1.5.zip",
       "sha256": "a9e412e3a738b59f8734e1abf08a1a4f2080df84203da2900736cf873df8abc3",
       "date": "2026-12-16",
       "dependencies": {}
