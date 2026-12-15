@@ -1,7 +1,7 @@
 {
   "name": "tigr_lz4",
   "description": "LZ4 block and frame encoder and decoder with streaming and XXH32 checksum.",
-  "summary": "LZ4 block decoder and interoperable frame helpers with bounded output and malformed-input checks.",
+  "summary": "LZ4 block codec and interoperable frame compressor/decoder with greedy matches, bounded output and malformed-input checks.",
   "domain": "compression",
   "use_when": "Decode LZ4 blocks or frames and encode interoperable stored-block frames.",
   "keywords": [
