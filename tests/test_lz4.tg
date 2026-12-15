@@ -16,6 +16,11 @@ t.ok(block_decompress(block_compress(plain)) == plain, "literal block round trip
 t.ok(block_decompress([0x32, 97, 98, 99, 3, 0]) == [97, 98, 99, 97, 98, 99, 97, 98, 99], "match vector")
 framed = frame_compress(plain)
 t.ok(frame_decompress(framed) == plain, "frame round trip")
+repeated: list[int] = [65] * 512
+compressed = block_compress(repeated)
+t.ok(len(compressed) < len(repeated) and block_decompress(compressed) == repeated, "greedy match compression")
+framed_repeated = frame_compress(repeated)
+t.ok(frame_decompress(framed_repeated) == repeated and (framed_repeated[7] & 128) == 0, "compressed frame block")
 truncated: bool = False
 try:
     frame_decompress(framed[0:8])

@@ -39,18 +39,41 @@ def block_decompress(data: list[int], max_output: int = 16777216) -> list[int]:
     return out
 
 def block_compress(data: list[int]) -> list[int]:
-    """Encode a valid raw LZ4 block using a bounded literal sequence."""
+    """Encode a raw LZ4 block with a bounded greedy 4-byte hash match finder."""
     n: int = len(data)
     out: list[int] = []
-    first: int = n if n < 15 else 15
-    out.append(first << 4)
-    if n >= 15:
-        left: int = n - 15
-        while left >= 255: out.append(255); left -= 255
-        out.append(left)
     for b in data:
         if b < 0 or b > 255: raise ValueError("lz4: byte out of range")
-        out.append(b)
+    table: list[int] = [-1] * 65536
+    anchor: int = 0; i: int = 0; limit: int = n - 5
+    while i + 4 <= limit:
+        h: int = ((data[i] * 251 + data[i + 1]) * 251 + data[i + 2]) * 251 + data[i + 3]
+        h = h & 65535; prev: int = table[h]; table[h] = i
+        if prev >= 0 and i - prev <= 65535 and data[prev] == data[i] and data[prev + 1] == data[i + 1] and data[prev + 2] == data[i + 2] and data[prev + 3] == data[i + 3]:
+            ml: int = 4
+            while i + ml < limit and data[prev + ml] == data[i + ml]: ml += 1
+            lit: int = i - anchor; token: int = (15 if lit >= 15 else lit) << 4
+            mcode: int = ml - 4; token = token | (15 if mcode >= 15 else mcode); out.append(token)
+            left: int = lit
+            if lit >= 15:
+                left = lit - 15
+                while left >= 255: out.append(255); left -= 255
+                out.append(left)
+            for j in range(lit): out.append(data[anchor + j])
+            offset: int = i - prev; out.append(offset & 255); out.append((offset >> 8) & 255)
+            if mcode >= 15:
+                left = mcode - 15
+                while left >= 255: out.append(255); left -= 255
+                out.append(left)
+            i += ml; anchor = i
+        else:
+            i += 1
+    lit = n - anchor; token = (15 if lit >= 15 else lit) << 4; out.append(token)
+    if lit >= 15:
+        left = lit - 15
+        while left >= 255: out.append(255); left -= 255
+        out.append(left)
+    for j in range(lit): out.append(data[anchor + j])
     return out
 
 def _xxh32(data: list[int]) -> int:
@@ -66,16 +89,23 @@ def _xxh32(data: list[int]) -> int:
     return int(h ^ (h >> 16))
 
 def frame_compress(data: list[int], block_size: int = 4194304) -> list[int]:
-    """Write an interoperable LZ4 frame using independent stored blocks."""
+    """Write an interoperable LZ4 frame, choosing compressed blocks when smaller."""
     if block_size < 1 or block_size > 4194304: raise ValueError("lz4: invalid block size")
     flg: int = 0x60; bd: int = 0x40
     out: list[int] = [MAGIC0, MAGIC1, MAGIC2, MAGIC3, flg, bd, (_xxh32([flg, bd]) >> 8) & 255]
     p: int = 0
     while p < len(data):
         take: int = block_size if len(data) - p > block_size else len(data) - p
-        n: int = take | 0x80000000
+        block: list[int] = []
+        for i in range(take): block.append(data[p + i] & 255)
+        compressed: list[int] = block_compress(block)
+        stored_flag: int = 0x80000000 if len(compressed) >= take else 0
+        n: int = (take if stored_flag != 0 else len(compressed)) | stored_flag
         out.extend([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
-        for i in range(take): out.append(data[p + i] & 255)
+        if stored_flag != 0:
+            for b in block: out.append(b)
+        else:
+            for b in compressed: out.append(b)
         p += take
     out.extend([0, 0, 0, 0])
     return out
