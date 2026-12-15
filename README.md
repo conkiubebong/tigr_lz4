@@ -1,6 +1,10 @@
 # tigr_lz4
 
-LZ4 block and frame encoder and decoder with streaming and XXH32 checksum.
+Bounded LZ4 raw-block decoding and interoperable frame handling for Tigr.
+Frame encoding currently uses valid independent stored blocks; the decoder
+accepts both stored and compressed LZ4 blocks.
+
+See [the documentation](lz4/docs/README.md).
 
 ## Install
 

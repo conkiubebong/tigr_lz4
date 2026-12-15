@@ -1,0 +1,10 @@
+Upstream references
+===================
+
+PSeitz/lz4_flex
+  https://github.com/PSeitz/lz4_flex
+  MIT License.
+
+pierrec/lz4
+  https://github.com/pierrec/lz4
+  BSD-3-Clause license.

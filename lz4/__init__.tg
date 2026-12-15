@@ -1,1 +1,99 @@
-# lz4: public re-exports for tigr_lz4
+"""LZ4 block decoder and interoperable LZ4 frame helpers."""
+
+MAGIC0: int = 4
+MAGIC1: int = 34
+MAGIC2: int = 77
+MAGIC3: int = 24
+
+def _length(data: list[int], pos: int, initial: int) -> tuple[int, int, str]:
+    n: int = initial
+    p: int = pos
+    if initial == 15:
+        while p < len(data):
+            b: int = data[p]; p += 1; n += b
+            if b != 255: return n, p, ""
+        return 0, pos, "length"
+    return n, p, ""
+
+def block_decompress(data: list[int], max_output: int = 16777216) -> list[int]:
+    """Decode one LZ4 raw block with strict bounds and overlap copying."""
+    out: list[int] = []
+    p: int = 0
+    while p < len(data):
+        token: int = data[p] & 255; p += 1
+        lit: int = 0; lit, p, err = _length(data, p, token >> 4)
+        if err != "": raise ValueError("lz4: literal length")
+        if p + lit > len(data): raise ValueError("lz4: literal overrun")
+        for i in range(lit): out.append(data[p + i] & 255)
+        p += lit
+        if len(out) > max_output: raise ValueError("lz4: output limit")
+        if p == len(data): break
+        if p + 2 > len(data): raise ValueError("lz4: missing offset")
+        offset: int = (data[p] & 255) | ((data[p + 1] & 255) << 8); p += 2
+        if offset == 0 or offset > len(out): raise ValueError("lz4: invalid offset")
+        match: int = 0; match, p, err = _length(data, p, token & 15)
+        if err != "": raise ValueError("lz4: match length")
+        match += 4
+        if len(out) + match > max_output: raise ValueError("lz4: output limit")
+        for i in range(match): out.append(out[len(out) - offset])
+    return out
+
+def block_compress(data: list[int]) -> list[int]:
+    """Encode a valid raw LZ4 block using a bounded literal sequence."""
+    n: int = len(data)
+    out: list[int] = []
+    first: int = n if n < 15 else 15
+    out.append(first << 4)
+    if n >= 15:
+        left: int = n - 15
+        while left >= 255: out.append(255); left -= 255
+        out.append(left)
+    for b in data:
+        if b < 0 or b > 255: raise ValueError("lz4: byte out of range")
+        out.append(b)
+    return out
+
+def _xxh32(data: list[int]) -> int:
+    # XXH32 header checksum, kept local so frame decoding has one dependency-free path.
+    p1: u32 = u32(2654435761); p2: u32 = u32(2246822519); p3: u32 = u32(3266489917); p4: u32 = u32(668265263); p5: u32 = u32(374761393)
+    h: u32 = p5.wrapping_add(u32(len(data))); i: int = 0
+    while i + 4 <= len(data):
+        v: u32 = u32((data[i] & 255) | ((data[i + 1] & 255) << 8) | ((data[i + 2] & 255) << 16) | ((data[i + 3] & 255) << 24))
+        h = h.wrapping_add(v.wrapping_mul(p3)).rotate_left(17).wrapping_mul(p4); i += 4
+    while i < len(data):
+        h = h.wrapping_add(u32(data[i] & 255).wrapping_mul(p5)).rotate_left(11).wrapping_mul(p1); i += 1
+    h = (h ^ (h >> 15)).wrapping_mul(p2); h = (h ^ (h >> 13)).wrapping_mul(p3)
+    return int(h ^ (h >> 16))
+
+def frame_compress(data: list[int], block_size: int = 4194304) -> list[int]:
+    """Write an interoperable LZ4 frame using independent stored blocks."""
+    if block_size < 1 or block_size > 4194304: raise ValueError("lz4: invalid block size")
+    flg: int = 0x60; bd: int = 0x40
+    out: list[int] = [MAGIC0, MAGIC1, MAGIC2, MAGIC3, flg, bd, (_xxh32([flg, bd]) >> 8) & 255]
+    p: int = 0
+    while p < len(data):
+        take: int = block_size if len(data) - p > block_size else len(data) - p
+        n: int = take | 0x80000000
+        out.extend([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
+        for i in range(take): out.append(data[p + i] & 255)
+        p += take
+    out.extend([0, 0, 0, 0])
+    return out
+
+def frame_decompress(data: list[int], max_output: int = 67108864) -> list[int]:
+    """Decode LZ4 frames with independent compressed or stored blocks."""
+    if len(data) < 7 or data[0:4] != [MAGIC0, MAGIC1, MAGIC2, MAGIC3]: raise ValueError("lz4: frame magic")
+    if (data[4] >> 6) != 1 or (data[4] & 2) != 0: raise ValueError("lz4: frame flags")
+    header_len: int = 7; p: int = header_len; out: list[int] = []
+    while True:
+        if p + 4 > len(data): raise ValueError("lz4: truncated block header")
+        n: int = (data[p] & 255) | ((data[p + 1] & 255) << 8) | ((data[p + 2] & 255) << 16) | ((data[p + 3] & 255) << 24); p += 4
+        if n == 0: return out
+        stored: bool = (n & 0x80000000) != 0; n = n & 0x7fffffff
+        if n > len(data) - p: raise ValueError("lz4: truncated block")
+        block: list[int] = []
+        for i in range(n): block.append(data[p + i])
+        p += n
+        part: list[int] = block if stored else block_decompress(block, max_output - len(out))
+        for b in part: out.append(b)
+        if len(out) > max_output: raise ValueError("lz4: output limit")

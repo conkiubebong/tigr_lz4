@@ -1,0 +1,26 @@
+from lz4 import block_compress, block_decompress, frame_compress, frame_decompress
+
+class Test:
+    passed: int
+    failed: int
+    def __init__(self) -> None:
+        self.passed = 0; self.failed = 0
+    def ok(self, value: bool, name: str) -> None:
+        if value: self.passed += 1
+        else: self.failed += 1; print("FAIL " + name)
+
+t: Test = Test()
+plain: list[int] = [84, 105, 103, 114, 32, 76, 90, 52]
+t.ok(block_decompress(block_compress(plain)) == plain, "literal block round trip")
+# Official-style compressed block: literals "abc", offset 3, match length 4.
+t.ok(block_decompress([0x32, 97, 98, 99, 3, 0]) == [97, 98, 99, 97, 98, 99, 97, 98, 99], "match vector")
+framed = frame_compress(plain)
+t.ok(frame_decompress(framed) == plain, "frame round trip")
+truncated: bool = False
+try:
+    frame_decompress(framed[0:8])
+except ValueError:
+    truncated = True
+t.ok(truncated, "truncated frame is rejected")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
