@@ -1,0 +1,14 @@
+{
+  "name": "tigr_lz4",
+  "description": "LZ4 block and frame encoder and decoder with streaming and XXH32 checksum.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "lz4"
+  ],
+  "verified_targets": []
+}
