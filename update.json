@@ -4,11 +4,27 @@
   "summary": "LZ4 block decoder and interoperable frame helpers with bounded output and malformed-input checks.",
   "domain": "compression",
   "use_when": "Decode LZ4 blocks or frames and encode interoperable stored-block frames.",
-  "keywords": ["lz4", "compression", "frame", "block", "streaming", "decompress"],
-  "latest": "",
-  "versions": {},
+  "keywords": [
+    "lz4",
+    "compression",
+    "frame",
+    "block",
+    "streaming",
+    "decompress"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_lz4/releases/download/v0.1.0/tigr_lz4-v0.1.0.zip",
+      "sha256": "12cd41563898a1120c34196f86259a28cf3ecd1875c0790e20fb0d8571746309",
+      "date": "2026-12-16",
+      "dependencies": {}
+    }
+  },
   "imports": [
     "lz4"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
