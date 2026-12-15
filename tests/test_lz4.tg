@@ -19,6 +19,8 @@ t.ok(frame_decompress(framed) == plain, "frame round trip")
 repeated: list[int] = [65] * 512
 compressed = block_compress(repeated)
 t.ok(len(compressed) < len(repeated) and block_decompress(compressed) == repeated, "greedy match compression")
+rust_lz4_flex: list[int] = [31, 65, 1, 0, 255, 231, 96, 65, 65, 65, 65, 65, 65]
+t.ok(block_decompress(rust_lz4_flex) == repeated, "lz4_flex raw block vector")
 framed_repeated = frame_compress(repeated)
 t.ok(frame_decompress(framed_repeated) == repeated and (framed_repeated[7] & 128) == 0, "compressed frame block")
 truncated: bool = False
