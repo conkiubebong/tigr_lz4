@@ -8,3 +8,6 @@ PSeitz/lz4_flex
 pierrec/lz4
   https://github.com/pierrec/lz4
   BSD-3-Clause license.
+
+These projects are listed as behavior references. A license review on 2026-12-24
+read this module's `__init__.tg` and found no sign of translated code.
