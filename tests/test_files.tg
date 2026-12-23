@@ -1,0 +1,44 @@
+"""Round trips of lz4.files with every frame option, and the block decoder of the library as a
+second opinion. Writes under the work folder of the current folder."""
+import tigrfs_windows as fs
+from lz4 import frame_decompress
+from lz4.files import Lz4Info, lz4_info_parse, lz4_file_compress, lz4_file_decompress
+
+
+def main() -> None:
+    fs.create_dir_all("work")
+    data: list[int] = []
+    s: int = 5
+    while len(data) < 300000:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        if (s >> 4) % 3 == 0:
+            data.append((s >> 16) & 255)
+        else:
+            for ch in "partition super.img " if (s >> 9) % 2 == 0 else "aaaaaaaaaaaaaaaaaaaaaaaa":
+                data.append(ord(ch))
+    passed: int = 0
+    failed: int = 0
+    for size in [0, 1, 12, 13, 65536, 65537, len(data)]:
+        fs.write_file("work\\raw", data[0:size])
+        for line in ["0,4,1,0,1,1,0", "0,4,1,1,0,0,0", "0,6,1,0,1,1,0", "1,6,1,0,0,0,0"]:
+            info: Lz4Info = lz4_info_parse(line)
+            lz4_file_compress("work\\raw", "work\\packed", info)
+            back: Lz4Info = lz4_file_decompress("work\\packed", "work\\back")
+            same: bool = fs.read_file("work\\back") == data[0:size] and back.size == size and back.legacy == info.legacy and back.block_checksum == info.block_checksum and back.content_checksum == info.content_checksum and back.content_size == info.content_size
+            if same:
+                passed += 1
+            else:
+                failed += 1
+                print("FAIL size " + str(size) + " " + line)
+    lz4_file_compress("work\\raw", "work\\packed", lz4_info_parse("0,4,1,0,0,0,0"))
+    if frame_decompress(fs.read_file("work\\packed")) == data:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL the library decoder reads the frame differently")
+    print(str(passed) + " passed, " + str(failed) + " failed")
+    if failed > 0:
+        raise ValueError("tests failed")
+
+
+main()

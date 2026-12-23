@@ -1,0 +1,644 @@
+"""LZ4 frames on files of any size (Windows, native builds; uses `tigr_win32`).
+
+    info = lz4_file_decompress("super.img.lz4", "super.img")
+    lz4_file_compress("super.img", "new.lz4", info, jobs=16)     # same frame flags
+
+`Lz4Info` keeps what the frame header said (block size, linked or independent blocks,
+checksums, content size) so that a rebuilt file is framed like the original.
+
+With `jobs` > 1 the blocks are compressed by that many processes of the running program,
+which must then start with
+
+    if lz4_worker(args):      # args = the command line without the program name
+        return
+
+Legacy frames (magic 0x184C2102, used by ramdisks) are read and written too.
+"""
+
+import mem
+from win32.file import File, open_read, create, FILE_BEGIN
+from win32.process import spawn, Child, get_env, set_env, unset_env, CREATE_NO_WINDOW
+from win32.path import module_path
+
+MAGIC: int = 0x184D2204
+LEGACY: int = 0x184C2102
+LEGACY_BLOCK: int = 8388608
+HISTORY: int = 65536
+PIECE: int = 1048576
+GUARD: str = "LZ4_WORKER"
+MASK: int = 4294967295
+
+
+class Lz4Info:
+    """The frame of a file."""
+    legacy: bool
+    block_code: int             # 4 = 64 KB, 5 = 256 KB, 6 = 1 MB, 7 = 4 MB
+    independent: bool
+    block_checksum: bool
+    content_checksum: bool
+    content_size: bool          # the header states the size
+    size: int                   # bytes of content
+
+    def __init__(self) -> None:
+        self.legacy = False
+        self.block_code = 6
+        self.independent = True
+        self.block_checksum = False
+        self.content_checksum = True
+        self.content_size = True
+        self.size = 0
+
+    def block_max(self) -> int:
+        if self.legacy:
+            return LEGACY_BLOCK
+        return 1 << (8 + 2 * self.block_code)
+
+    def text(self) -> str:
+        """One line that `lz4_info_parse` reads back."""
+        return ",".join([str(int(self.legacy)), str(self.block_code), str(int(self.independent)), str(int(self.block_checksum)), str(int(self.content_checksum)), str(int(self.content_size)), str(self.size)])
+
+
+def lz4_info_parse(line: str) -> Lz4Info:
+    f: list[str] = line.split(",")
+    if len(f) != 7:
+        raise ValueError("lz4: bad frame description: " + line)
+    i: Lz4Info = Lz4Info()
+    i.legacy = f[0] == "1"
+    i.block_code = int(f[1])
+    i.independent = f[2] == "1"
+    i.block_checksum = f[3] == "1"
+    i.content_checksum = f[4] == "1"
+    i.content_size = f[5] == "1"
+    i.size = int(f[6])
+    return i
+
+
+# ------------------------------------------------------------------ XXH32
+
+def _rotl(v: u32, n: int) -> u32:
+    return v.rotate_left(n)
+
+
+class Xxh32:
+    """Streaming XXH32 over raw memory."""
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+    total: int
+    held: int
+    tail: int                   # 16 byte buffer
+
+    def __init__(self) -> None:
+        self.a = u32(2654435761).wrapping_add(u32(2246822519))
+        self.b = u32(2246822519)
+        self.c = u32(0)
+        self.d = u32(0).wrapping_sub(u32(2654435761))
+        self.total = 0
+        self.held = 0
+        self.tail = mem.alloc(16)
+
+    def _stripes(self, p: int, count: int) -> None:
+        p1: u32 = u32(2654435761)
+        p2: u32 = u32(2246822519)
+        a: u32 = self.a
+        b: u32 = self.b
+        c: u32 = self.c
+        d: u32 = self.d
+        i: int = 0
+        while i < count:
+            a = _rotl(a.wrapping_add(u32(mem.read_u32(p)).wrapping_mul(p2)), 13).wrapping_mul(p1)
+            b = _rotl(b.wrapping_add(u32(mem.read_u32(p + 4)).wrapping_mul(p2)), 13).wrapping_mul(p1)
+            c = _rotl(c.wrapping_add(u32(mem.read_u32(p + 8)).wrapping_mul(p2)), 13).wrapping_mul(p1)
+            d = _rotl(d.wrapping_add(u32(mem.read_u32(p + 12)).wrapping_mul(p2)), 13).wrapping_mul(p1)
+            p += 16
+            i += 1
+        self.a = a
+        self.b = b
+        self.c = c
+        self.d = d
+
+    def update(self, p: int, n: int) -> None:
+        self.total += n
+        if self.held > 0:
+            while self.held < 16 and n > 0:
+                mem.write_u8(self.tail + self.held, mem.read_u8(p))
+                self.held += 1
+                p += 1
+                n -= 1
+            if self.held < 16:
+                return
+            self._stripes(self.tail, 1)
+            self.held = 0
+        whole: int = n // 16
+        self._stripes(p, whole)
+        p += whole * 16
+        n -= whole * 16
+        i: int = 0
+        while i < n:
+            mem.write_u8(self.tail + i, mem.read_u8(p + i))
+            i += 1
+        self.held = n
+
+    def digest(self) -> int:
+        p2: u32 = u32(2246822519)
+        p3: u32 = u32(3266489917)
+        p4: u32 = u32(668265263)
+        p5: u32 = u32(374761393)
+        h: u32 = p5
+        if self.total >= 16:
+            h = _rotl(self.a, 1).wrapping_add(_rotl(self.b, 7)).wrapping_add(_rotl(self.c, 12)).wrapping_add(_rotl(self.d, 18))
+        h = h.wrapping_add(u32(self.total & MASK))
+        i: int = 0
+        while i + 4 <= self.held:
+            h = _rotl(h.wrapping_add(u32(mem.read_u32(self.tail + i)).wrapping_mul(p3)), 17).wrapping_mul(p4)
+            i += 4
+        while i < self.held:
+            h = _rotl(h.wrapping_add(u32(mem.read_u8(self.tail + i)).wrapping_mul(p5)), 11).wrapping_mul(u32(2654435761))
+            i += 1
+        h = (h ^ (h >> 15)).wrapping_mul(p2)
+        h = (h ^ (h >> 13)).wrapping_mul(p3)
+        return int(h ^ (h >> 16))
+
+
+def _xxh_of(p: int, n: int) -> int:
+    x: Xxh32 = Xxh32()
+    x.update(p, n)
+    v: int = x.digest()
+    mem.free(x.tail)
+    return v
+
+
+# ------------------------------------------------------------------ files
+
+def _open(path: str) -> File:
+    f: File = open_read(path)
+    if not f.valid:
+        raise ValueError("lz4: cannot open " + path)
+    return f
+
+
+def _create(path: str) -> File:
+    f: File = create(path)
+    if not f.valid:
+        raise ValueError("lz4: cannot create " + path)
+    return f
+
+
+def _fill(f: File, p: int, n: int) -> int:
+    """Read `n` bytes, fewer only at the end of the file."""
+    done: int = 0
+    while done < n:
+        got: int = f.read_block(p + done, n - done)
+        if got < 0:
+            raise ValueError("lz4: cannot read " + f.path)
+        if got == 0:
+            break
+        done += got
+    return done
+
+
+def _exact(f: File, p: int, n: int) -> None:
+    if _fill(f, p, n) != n:
+        raise ValueError("lz4: " + f.path + " is cut off")
+
+
+def _put(f: File, p: int, n: int) -> None:
+    if n > 0 and not f.write_block(p, n):
+        raise ValueError("lz4: cannot write " + f.path)
+
+
+def _u32_at(f: File, p: int) -> int:
+    _exact(f, p, 4)
+    return mem.read_u32(p)
+
+
+def _put_u32(f: File, p: int, v: int) -> None:
+    mem.write_u32(p, v)
+    _put(f, p, 4)
+
+
+# ------------------------------------------------------------------ block decoder
+
+def _decode(src: int, n: int, dst: int, out: int, cap: int) -> int:
+    """Decode one block of `n` bytes at `src` into `dst` from position `out` (bytes before it
+    are the history); returns the new position, at most `cap`."""
+    p: int = 0
+    while p < n:
+        token: int = mem.read_u8(src + p)
+        p += 1
+        lit: int = token >> 4
+        if lit == 15:
+            while True:
+                if p >= n:
+                    raise ValueError("lz4: literal length is cut off")
+                b: int = mem.read_u8(src + p)
+                p += 1
+                lit += b
+                if b != 255:
+                    break
+        if p + lit > n or out + lit > cap:
+            raise ValueError("lz4: literals run past the block")
+        i: int = 0
+        while i + 8 <= lit:
+            mem.write_i64(dst + out + i, mem.read_i64(src + p + i))
+            i += 8
+        while i < lit:
+            mem.write_u8(dst + out + i, mem.read_u8(src + p + i))
+            i += 1
+        p += lit
+        out += lit
+        if p == n:
+            break
+        if p + 2 > n:
+            raise ValueError("lz4: offset is cut off")
+        dist: int = mem.read_u8(src + p) | (mem.read_u8(src + p + 1) << 8)
+        p += 2
+        if dist == 0 or dist > out:
+            raise ValueError("lz4: bad offset")
+        ml: int = token & 15
+        if ml == 15:
+            while True:
+                if p >= n:
+                    raise ValueError("lz4: match length is cut off")
+                c: int = mem.read_u8(src + p)
+                p += 1
+                ml += c
+                if c != 255:
+                    break
+        ml += 4
+        if out + ml > cap:
+            raise ValueError("lz4: match runs past the block")
+        j: int = 0
+        frm: int = dst + out - dist
+        to: int = dst + out
+        if dist >= 8:
+            while j + 8 <= ml:
+                mem.write_i64(to + j, mem.read_i64(frm + j))
+                j += 8
+        while j < ml:
+            mem.write_u8(to + j, mem.read_u8(frm + j))
+            j += 1
+        out += ml
+    return out
+
+
+# ------------------------------------------------------------------ block encoder
+
+def _length(dst: int, o: int, v: int) -> int:
+    while v >= 255:
+        mem.write_u8(dst + o, 255)
+        o += 1
+        v -= 255
+    mem.write_u8(dst + o, v)
+    return o + 1
+
+
+def _sequence(src: int, dst: int, o: int, anchor: int, lit: int, ml: int, dist: int) -> int:
+    """Write one sequence; `ml` 0 writes the closing literals."""
+    code: int = ml - 4 if ml > 0 else 0
+    token: int = ((15 if lit >= 15 else lit) << 4) | (15 if code >= 15 else code)
+    mem.write_u8(dst + o, token)
+    o += 1
+    if lit >= 15:
+        o = _length(dst, o, lit - 15)
+    i: int = 0
+    while i + 8 <= lit:
+        mem.write_i64(dst + o + i, mem.read_i64(src + anchor + i))
+        i += 8
+    while i < lit:
+        mem.write_u8(dst + o + i, mem.read_u8(src + anchor + i))
+        i += 1
+    o += lit
+    if ml == 0:
+        return o
+    mem.write_u8(dst + o, dist & 255)
+    mem.write_u8(dst + o + 1, dist >> 8)
+    o += 2
+    if code >= 15:
+        o = _length(dst, o, code - 15)
+    return o
+
+
+def _encode(src: int, n: int, dst: int, table: list[int]) -> int:
+    """Compress `n` bytes at `src` into `dst` (at least n + n/255 + 16 bytes); returns the
+    size. `table` holds 65536 entries and is cleared here."""
+    k: int = 0
+    while k < 65536:
+        table[k] = -1
+        k += 1
+    o: int = 0
+    anchor: int = 0
+    i: int = 0
+    last_start: int = n - 12            # no match starts later
+    last_end: int = n - 5               # no match ends later
+    miss: int = 0
+    while i <= last_start:
+        seq: int = mem.read_u32(src + i)
+        h: int = ((seq * 506832829) & MASK) >> 16
+        cand: int = table[h]
+        table[h] = i
+        if cand < 0 or i - cand > 65535 or mem.read_u32(src + cand) != seq:
+            i += 1 + (miss >> 6)
+            miss += 1
+            continue
+        miss = 0
+        ml: int = 4
+        while i + ml + 8 <= last_end and mem.read_i64(src + cand + ml) == mem.read_i64(src + i + ml):
+            ml += 8
+        while i + ml < last_end and mem.read_u8(src + cand + ml) == mem.read_u8(src + i + ml):
+            ml += 1
+        o = _sequence(src, dst, o, anchor, i - anchor, ml, i - cand)
+        i += ml
+        anchor = i
+    return _sequence(src, dst, o, anchor, n - anchor, 0, 0)
+
+
+# ------------------------------------------------------------------ reading
+
+def _header(f: File, scratch: int) -> Lz4Info:
+    info: Lz4Info = Lz4Info()
+    magic: int = _u32_at(f, scratch)
+    if magic == LEGACY:
+        info.legacy = True
+        info.content_checksum = False
+        info.content_size = False
+        return info
+    if magic != MAGIC:
+        raise ValueError("lz4: " + f.path + " is not an LZ4 frame")
+    _exact(f, scratch, 2)
+    flg: int = mem.read_u8(scratch)
+    bd: int = mem.read_u8(scratch + 1)
+    if (flg >> 6) != 1 or (flg & 1) != 0:
+        raise ValueError("lz4: unsupported frame version or dictionary")
+    info.independent = (flg & 32) != 0
+    info.block_checksum = (flg & 16) != 0
+    info.content_size = (flg & 8) != 0
+    info.content_checksum = (flg & 4) != 0
+    info.block_code = (bd >> 4) & 7
+    if info.block_code < 4:
+        raise ValueError("lz4: bad block size in " + f.path)
+    n: int = 2
+    if info.content_size:
+        _exact(f, scratch + 2, 8)
+        info.size = mem.read_i64(scratch + 2)
+        n = 10
+    want: int = (_xxh_of(scratch, n) >> 8) & 255
+    _exact(f, scratch + n, 1)
+    if mem.read_u8(scratch + n) != want:
+        raise ValueError("lz4: header checksum of " + f.path + " is wrong")
+    return info
+
+
+def lz4_file_info(path: str) -> Lz4Info:
+    """The frame header of a file (`size` is 0 when the header does not state it)."""
+    f: File = _open(path)
+    scratch: int = mem.alloc(64)
+    info: Lz4Info = _header(f, scratch)
+    mem.free(scratch)
+    f.close()
+    return info
+
+
+def lz4_file_decompress(src: str, dst: str) -> Lz4Info:
+    """Decompress file `src` (one frame) into `dst`, checking every checksum. Returns the
+    frame description with `size` set to the bytes written."""
+    f: File = _open(src)
+    end: int = f.size()
+    scratch: int = mem.alloc(64)
+    info: Lz4Info = _header(f, scratch)
+    stated: int = info.size
+    cap: int = info.block_max()
+    packed: int = mem.alloc(cap + cap // 255 + 64)
+    out_buf: int = mem.alloc(HISTORY + cap + 64)
+    out: File = _create(dst)
+    whole: Xxh32 = Xxh32()
+    total: int = 0
+    history: int = 0
+    pos: int = 4 if info.legacy else (15 if info.content_size else 7)
+    while True:
+        if info.legacy and pos >= end:
+            break
+        word: int = _u32_at(f, scratch)
+        pos += 4
+        if info.legacy:
+            if word == LEGACY:
+                continue
+        elif word == 0:
+            break
+        stored: bool = not info.legacy and (word & 2147483648) != 0
+        n: int = word & 2147483647 if not info.legacy else word
+        if n > cap + cap // 255 + 16:
+            raise ValueError("lz4: block of " + str(n) + " bytes is too large in " + src)
+        _exact(f, packed, n)
+        pos += n
+        if info.block_checksum:
+            if _u32_at(f, scratch) != _xxh_of(packed, n):
+                raise ValueError("lz4: a block of " + src + " is damaged (checksum)")
+            pos += 4
+        got: int = 0
+        if stored:
+            i: int = 0
+            while i + 8 <= n:
+                mem.write_i64(out_buf + history + i, mem.read_i64(packed + i))
+                i += 8
+            while i < n:
+                mem.write_u8(out_buf + history + i, mem.read_u8(packed + i))
+                i += 1
+            got = n
+        else:
+            got = _decode(packed, n, out_buf, history, history + cap) - history
+        _put(out, out_buf + history, got)
+        if info.content_checksum:
+            whole.update(out_buf + history, got)
+        total += got
+        if not info.independent and not info.legacy:
+            keep: int = history + got
+            if keep > HISTORY:
+                drop: int = keep - HISTORY
+                j: int = 0
+                while j < HISTORY:
+                    mem.write_i64(out_buf + j, mem.read_i64(out_buf + drop + j))
+                    j += 8
+                keep = HISTORY
+            history = keep
+    if info.content_checksum and _u32_at(f, scratch) != whole.digest():
+        raise ValueError("lz4: " + src + " is damaged (content checksum)")
+    if info.content_size and stated != total:
+        raise ValueError("lz4: " + src + " holds " + str(total) + " bytes, its header says " + str(stated))
+    info.size = total
+    mem.free(packed)
+    mem.free(out_buf)
+    mem.free(scratch)
+    mem.free(whole.tail)
+    out.close()
+    f.close()
+    return info
+
+
+# ------------------------------------------------------------------ writing
+
+def _compress_range(src: str, dst: str, off: int, length: int, info: Lz4Info) -> None:
+    """The block records for `length` bytes of `src` from `off` (a multiple of the block size)."""
+    f: File = _open(src)
+    if not f.seek(off, FILE_BEGIN):
+        raise ValueError("lz4: cannot seek in " + src)
+    out: File = _create(dst)
+    cap: int = info.block_max()
+    data: int = mem.alloc(cap + 64)
+    packed: int = mem.alloc(cap + cap // 255 + 64)
+    scratch: int = mem.alloc(64)
+    table: list[int] = [-1] * 65536
+    left: int = length
+    while left > 0:
+        n: int = left if left < cap else cap
+        _exact(f, data, n)
+        c: int = _encode(data, n, packed, table)
+        body: int = packed
+        word: int = c
+        if not info.legacy and c >= n:
+            body = data
+            c = n
+            word = n | 2147483648
+        _put_u32(out, scratch, word)
+        _put(out, body, c)
+        if info.block_checksum:
+            _put_u32(out, scratch, _xxh_of(body, c))
+        left -= n
+    mem.free(data)
+    mem.free(packed)
+    mem.free(scratch)
+    f.close()
+    out.close()
+
+
+def lz4_worker(args: list[str]) -> bool:
+    """Run one worker job when `args` asks for it; False for any other command line."""
+    if len(args) != 6 or args[0] != "lz4-worker":
+        return False
+    _compress_range(args[1], args[2], int(args[3]), int(args[4]), lz4_info_parse(args[5]))
+    f: File = _create(args[2] + ".done")
+    f.close()
+    return True
+
+
+def lz4_file_compress(src: str, dst: str, info: Lz4Info = Lz4Info(), jobs: int = 1) -> int:
+    """Compress file `src` into `dst` framed as `info` says (the default is what `lz4 -B6
+    --content-size` writes). Blocks are written independent. Returns the bytes of `dst`."""
+    size_of: File = _open(src)
+    size: int = size_of.size()
+    size_of.close()
+    cap: int = info.block_max()
+    blocks: int = (size + cap - 1) // cap
+    parts: list[str] = []
+    offs: list[int] = []
+    lens: list[int] = []
+    groups: int = jobs if jobs > 1 else 1
+    if blocks < groups:
+        groups = blocks
+    k: int = 0
+    off: int = 0
+    while k < groups:
+        take: int = (blocks // groups + (1 if k < blocks % groups else 0)) * cap
+        if off + take > size:
+            take = size - off
+        parts.append(dst + ".part" + str(k))
+        offs.append(off)
+        lens.append(take)
+        off += take
+        k += 1
+    out: File = _create(dst)
+    scratch: int = mem.alloc(64)
+    if info.legacy:
+        _put_u32(out, scratch, LEGACY)
+    else:
+        _put_u32(out, scratch, MAGIC)
+        flg: int = 64 | 32 | (16 if info.block_checksum else 0) | (8 if info.content_size else 0) | (4 if info.content_checksum else 0)
+        mem.write_u8(scratch, flg)
+        mem.write_u8(scratch + 1, info.block_code << 4)
+        n: int = 2
+        if info.content_size:
+            mem.write_i64(scratch + 2, size)
+            n = 10
+        mem.write_u8(scratch + n, (_xxh_of(scratch, n) >> 8) & 255)
+        _put(out, scratch, n + 1)
+    children: list[Child] = []
+    if len(parts) > 1:
+        if get_env(GUARD) != "":
+            raise ValueError("lz4: a worker process cannot start workers (the program must call lz4_worker)")
+        exe: str = module_path()
+        set_env(GUARD, "1")
+        i: int = 0
+        while i < len(parts):
+            children.append(spawn(exe, ["lz4-worker", src, parts[i], str(offs[i]), str(lens[i]), info.text()], "", CREATE_NO_WINDOW))
+            i += 1
+        unset_env(GUARD)
+    elif len(parts) == 1:
+        _compress_range(src, parts[0], offs[0], lens[0], info)
+    # the content checksum is taken here while the workers compress
+    whole: Xxh32 = Xxh32()
+    buf: int = mem.alloc(PIECE)
+    if info.content_checksum and not info.legacy:
+        f: File = _open(src)
+        while True:
+            got: int = _fill(f, buf, PIECE)
+            if got == 0:
+                break
+            whole.update(buf, got)
+        f.close()
+    bad: int = 0
+    j: int = 0
+    while j < len(children):
+        c: Child = children[j]
+        while not c.wait(60000):
+            pass
+        done: File = open_read(parts[j] + ".done")
+        if c.exit_code() != 0 or not done.valid:
+            bad += 1
+        else:
+            done.close()
+        c.close()
+        j += 1
+    if bad > 0:
+        raise ValueError("lz4: " + str(bad) + " worker processes failed")
+    for part in parts:
+        p: File = _open(part)
+        while True:
+            got2: int = _fill(p, buf, PIECE)
+            if got2 == 0:
+                break
+            _put(out, buf, got2)
+        p.close()
+        _remove(part)
+        _remove(part + ".done")
+    if not info.legacy:
+        _put_u32(out, scratch, 0)
+        if info.content_checksum:
+            _put_u32(out, scratch, whole.digest())
+    out.close()
+    made: File = _open(dst)
+    total: int = made.size()
+    made.close()
+    mem.free(buf)
+    mem.free(scratch)
+    mem.free(whole.tail)
+    return total
+
+
+@extern("C", dll="kernel32.dll")
+def DeleteFileW(name: list[u16]) -> i32:
+    pass
+
+
+def _remove(path: str) -> None:
+    wide: list[u16] = []
+    for ch in path:
+        c: int = ord(ch)
+        if c > 65535:
+            c -= 65536
+            wide.append(u16(55296 + (c >> 10)))
+            wide.append(u16(56320 + (c & 1023)))
+        else:
+            wide.append(u16(c))
+    wide.append(u16(0))
+    DeleteFileW(wide)
